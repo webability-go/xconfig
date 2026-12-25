@@ -43,9 +43,12 @@
 //	key:=value          # force-replace — overwrites even when merging
 //	key+=value          # force-add    — appends even when loading
 //
-// Keys are case-sensitive and must not contain whitespace or the '=' character.
-// Leading and trailing whitespace around both the key and the value is trimmed
-// automatically. An empty key is silently ignored.
+// Keys are case-sensitive and must not contain the '=' character. Leading and
+// trailing whitespace around both the key and the value is trimmed
+// automatically. A line with an empty key (=value) is kept as a comment. A key
+// with an empty dotted segment (such as .a or a..b) or a segment starting with
+// '#' or ';' is an error. Lines starting with # or ; after leading spaces are
+// comments too.
 //
 // A complete example file:
 //
@@ -84,6 +87,10 @@
 // Because the parser tries bool → int → float → string in that order, values
 // such as "1" become int, and "1.0" become float64. Use the forced-string
 // prefix described below if you need to store such values as strings.
+//
+// Only finite decimal numbers become float64: words such as nan, inf or
+// infinity (in any case) and hexadecimal floats are strings. The boolean
+// keywords are case-sensitive: TRUE or Yes are strings.
 //
 // # Forced-string prefix
 //
@@ -152,11 +159,17 @@
 //	    port, _ := db.GetInt("port")
 //	}
 //
-// Dotted keys can also be set programmatically. [XConfig.Set] and [XConfig.Add]
-// accept dotted paths and create the necessary sub-XConfig hierarchy:
+// Dotted keys can also be used programmatically. [XConfig.Set] and [XConfig.Add]
+// accept dotted paths and create the necessary sub-XConfig hierarchy, and every
+// getter and [XConfig.Del] resolve dotted paths too:
 //
 //	xc.Set("database.host", "db.example.com")
 //	xc.Set("database.port", 5432)
+//	port, _ := xc.GetInt("database.port")   // 5432
+//	xc.Del("database.port")
+//
+// A key cannot hold a plain value and a sub-configuration at the same time:
+// "a=5" followed by "a.b=1" (or the reverse) in the same file is an error.
 //
 // # Assignment operators
 //
@@ -209,8 +222,20 @@
 //	xc.MergeFile("config/local.conf")            // developer-local tweaks
 //	// Missing files are silently ignored if you wrap with os.IsNotExist.
 //
-// When a Merge* call is made into a non-empty XConfig, the Multiple field is
-// set to true, indicating that the data originates from more than one source.
+// When a Load* or Merge* call is made into a non-empty XConfig, the Multiple
+// field is set to true, indicating that the data originates from more than one
+// source. The entries of the new source are integrated in their own order, and
+// its comments are kept, so Marshal and SaveFile produce the same output every
+// time. A sub-configuration present in both sources is integrated leaf by leaf:
+// loading "database.port=5433" replaces database.port and keeps database.host.
+//
+// Load* and Merge* return the first error found (with its line number), for
+// instance a value whose type cannot be combined with the existing one. The
+// configuration may then be partially loaded.
+//
+// LoadXConfig and MergeXConfig work on a deep copy of their source: the
+// destination never shares memory with it, and a config can be merged into
+// itself.
 //
 // # Getting values
 //
@@ -240,7 +265,9 @@
 //	GetBoolCollection(key)    →  []bool
 //	GetTimeCollection(key)    →  []time.Time
 //
-// All getters return (zero-value, false) when the key does not exist.
+// All getters return (zero-value, false) when the key does not exist. They
+// accept dotted paths, and the arrays they return are copies: modifying them
+// does not modify the configuration.
 //
 // # Setting and deleting values
 //
@@ -264,6 +291,13 @@
 //
 //	xc.Del("temp")
 //
+// Set and Add refuse what could not be written back to a .conf file and read
+// again unchanged: invalid keys (empty, empty dotted segment, containing '=' or a
+// line break, a segment starting with '#' or ';', ending with ':' or '+'),
+// strings containing a line break, and floats that are not finite numbers.
+// Add returns the error; Set, whose signature is fixed by xcore.XDatasetDef,
+// writes it to the standard log. In both cases the configuration is unchanged.
+//
 // # Serialisation
 //
 // [XConfig.Marshal] returns the full configuration as a string in the .conf
@@ -276,6 +310,9 @@
 //	xc2 := xconfig.New()
 //	xc2.LoadString(text)
 //	v, _ := xc2.GetString("label")   // "true"  ← string, not bool
+//
+// Floats are always written with a decimal point (ratio=1.0, not ratio=1), so
+// they are read back as float64.
 //
 // [XConfig.SaveFile] writes the same output to a file with mode 0644.
 //
@@ -299,24 +336,28 @@
 // Write operations (Load*, Merge*, Set, Add, Del, SaveFile) acquire an
 // exclusive write lock.
 //
-// The internal mutex is never held while sub-XConfig values are accessed
-// through the pointer returned by [XConfig.GetConfig]. If callers share a
-// sub-XConfig pointer across goroutines, they must provide their own
-// synchronisation for those accesses.
+// Every sub-XConfig has its own lock. Operations through the parent (dotted
+// paths, Load*, Merge*, Marshal, Clone) lock each level from the top down, so
+// the *XConfig returned by [XConfig.GetConfig] can also be used concurrently.
 //
-// # Path safety
+// The exported fields (Parameters, Comments, Order, Multiple) are not protected:
+// use the methods when the XConfig is shared between goroutines.
 //
-// [XConfig.LoadFile], [XConfig.MergeFile], and [XConfig.SaveFile] reject
-// filenames that contain path-traversal sequences (..), returning an error
-// rather than reading or writing a file outside the intended directory tree.
+// # File paths
+//
+// [XConfig.LoadFile], [XConfig.MergeFile], and [XConfig.SaveFile] use the
+// filename as it is, including relative paths to parent directories (..):
+// configuration files are local and trusted. If a filename is ever built from
+// external input, validating it is the caller's responsibility.
 package xconfig
 
 import (
 	"bufio"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -326,7 +367,7 @@ import (
 )
 
 // VERSION is the semantic version of the XConfig library.
-const VERSION = "0.5.1"
+const VERSION = "0.5.2"
 
 // Parameter is an internal storage unit for a single configuration entry.
 //
@@ -336,7 +377,7 @@ const VERSION = "0.5.1"
 //
 // Type codes:
 //
-//	0  = unset (zero value; not yet assigned)
+//	0  = unset (zero value; not yet assigned) or a value of an unsupported type set with Set
 //	1  = string       11 = []string
 //	2  = int          12 = []int
 //	3  = float64      13 = []float64
@@ -377,13 +418,15 @@ func (p *Parameter) set(paramtype int, value interface{}, assignment int) {
 // When a slice (type 11–14) receives a compatible value, the new element or
 // elements are appended to the end of the slice.
 //
-// Passing incompatible types (e.g. adding a bool to an int parameter) returns
-// a descriptive error; no mutation occurs.
-//
-// Sub-XConfig entries (type 21) are recursively merged rather than replaced.
+// Passing incompatible types (e.g. adding a bool to an int parameter, or any
+// value to a sub-configuration) returns a descriptive error; no mutation occurs.
+// Sub-configurations are combined by XConfig.parsemap, never by add.
 func (p *Parameter) add(paramtype int, value interface{}, assignment int) error {
 	switch p.paramtype {
 	case 0: // not set yet — first assignment
+		if p.Value != nil {
+			return fmt.Errorf("The parameter cannot add a value to a value of unsupported type %T", p.Value)
+		}
 		p.paramtype = paramtype
 		p.Value = value
 	case 1: // string
@@ -394,6 +437,7 @@ func (p *Parameter) add(paramtype int, value interface{}, assignment int) error 
 		} else if paramtype == 11 {
 			// Existing scalar goes first to maintain chronological order.
 			p.Value = append([]string{p.Value.(string)}, value.([]string)...)
+			p.paramtype = 11
 		} else {
 			return errors.New("The parameter cannot add an incompatible value to a string")
 		}
@@ -404,6 +448,7 @@ func (p *Parameter) add(paramtype int, value interface{}, assignment int) error 
 			p.paramtype = 12
 		} else if paramtype == 12 {
 			p.Value = append([]int{p.Value.(int)}, value.([]int)...)
+			p.paramtype = 12
 		} else {
 			return errors.New("The parameter cannot add an incompatible value to an integer")
 		}
@@ -414,6 +459,7 @@ func (p *Parameter) add(paramtype int, value interface{}, assignment int) error 
 			p.paramtype = 13
 		} else if paramtype == 13 {
 			p.Value = append([]float64{p.Value.(float64)}, value.([]float64)...)
+			p.paramtype = 13
 		} else {
 			return errors.New("The parameter cannot add an incompatible value to a float")
 		}
@@ -424,6 +470,7 @@ func (p *Parameter) add(paramtype int, value interface{}, assignment int) error 
 			p.paramtype = 14
 		} else if paramtype == 14 {
 			p.Value = append([]bool{p.Value.(bool)}, value.([]bool)...)
+			p.paramtype = 14
 		} else {
 			return errors.New("The parameter cannot add an incompatible value to a boolean")
 		}
@@ -459,50 +506,54 @@ func (p *Parameter) add(paramtype int, value interface{}, assignment int) error 
 		} else {
 			return errors.New("The parameter cannot add an incompatible value to an array of booleans")
 		}
-	case 21: // nested sub-XConfig — merge recursively rather than replacing
-		if paramtype == 21 {
-			existingSub := p.Value.(*XConfig)
-			newSub := value.(*XConfig)
-			existingSub.parsemap(newSub, true)
-		}
+	case 21: // nested sub-XConfig: a value cannot be added to it
+		return errors.New("The parameter cannot add a value to a sub-configuration")
 	default:
 		return errors.New("Unknown parameter type")
 	}
 	return nil
 }
 
+// copyValue returns v with a freshly allocated copy of its backing array when
+// v is one of the slice types an XConfig stores, so that the result never
+// shares storage with v. Any other value is returned as it is.
+func copyValue(v interface{}) interface{} {
+	switch s := v.(type) {
+	case []string:
+		dst := make([]string, len(s))
+		copy(dst, s)
+		return dst
+	case []int:
+		dst := make([]int, len(s))
+		copy(dst, s)
+		return dst
+	case []float64:
+		dst := make([]float64, len(s))
+		copy(dst, s)
+		return dst
+	case []bool:
+		dst := make([]bool, len(s))
+		copy(dst, s)
+		return dst
+	case []time.Time:
+		dst := make([]time.Time, len(s))
+		copy(dst, s)
+		return dst
+	}
+	return v
+}
+
 // Clone returns a fully independent deep copy of the Parameter.
 //
-// Slice backing arrays ([]string, []int, []float64, []bool) are copied into
-// freshly allocated slices so that the original and the clone never share
-// underlying storage. Nested *XConfig values are cloned recursively via their
-// own Clone method.
+// Slice backing arrays ([]string, []int, []float64, []bool, []time.Time) are
+// copied into freshly allocated slices so that the original and the clone never
+// share underlying storage. Nested *XConfig values are cloned recursively via
+// their own Clone method.
 func (p *Parameter) Clone() *Parameter {
 	cloned := newParam()
-	var clonedval interface{}
-
-	switch v := p.Value.(type) {
-	case []string:
-		dst := make([]string, len(v))
-		copy(dst, v)
-		clonedval = dst
-	case []int:
-		dst := make([]int, len(v))
-		copy(dst, v)
-		clonedval = dst
-	case []float64:
-		dst := make([]float64, len(v))
-		copy(dst, v)
-		clonedval = dst
-	case []bool:
-		dst := make([]bool, len(v))
-		copy(dst, v)
-		clonedval = dst
-	default:
-		clonedval = p.Value
-		if cloneable, ok := clonedval.(interface{ Clone() xcore.XDatasetDef }); ok {
-			clonedval = cloneable.Clone()
-		}
+	clonedval := copyValue(p.Value)
+	if cloneable, ok := clonedval.(interface{ Clone() xcore.XDatasetDef }); ok {
+		clonedval = cloneable.Clone()
 	}
 	cloned.set(p.paramtype, clonedval, p.assignment)
 	return cloned
@@ -522,10 +573,15 @@ type XConfigDef interface {
 // or blank line text, preserving them across serialisation round-trips.
 // Order records the insertion sequence of both parameters and comments, which
 // is reproduced faithfully by Marshal and SaveFile.
-// Multiple is set to true the first time a second source is merged into this
-// config, indicating that the data originates from more than one file or string.
+// Multiple is set to true the first time a second source is loaded or merged
+// into this config, indicating that the data originates from more than one
+// file or string.
 //
-// An XConfig must be created via New; a zero value is not ready for use.
+// New is the recommended constructor, but the zero value XConfig{} is also
+// ready for use (its maps are created on the first write).
+//
+// The exported fields are read and written without any lock: use the methods
+// when the XConfig is shared between goroutines.
 type XConfig struct {
 	Parameters map[string]Parameter
 	Comments   map[string]string
@@ -549,106 +605,224 @@ func New() *XConfig {
 
 // ── Private helpers ───────────────────────────────────────────────────────────
 
-// validatePath rejects filenames that contain path-traversal sequences (..),
-// preventing callers from accidentally reading or writing files outside the
-// intended directory tree. An empty filename is accepted and treated as a
-// no-op by the callers that invoke this helper.
-func validatePath(filename string) error {
-	if filename == "" {
-		return nil
+// mInit creates the maps of a zero-value XConfig. It must be called with the
+// write lock held (or on an XConfig private to the caller) before any write.
+func (c *XConfig) mInit() {
+	if c.Parameters == nil {
+		c.Parameters = make(map[string]Parameter)
 	}
-	cleaned := filepath.Clean(filename)
-	for _, part := range strings.Split(filepath.ToSlash(cleaned), "/") {
-		if part == ".." {
-			return fmt.Errorf("xconfig: path traversal detected in filename %q", filename)
+	if c.Comments == nil {
+		c.Comments = make(map[string]string)
+	}
+}
+
+// errorAt builds an xconfig error, prefixed with the line number of the source
+// file or string when it is known (line > 0).
+func errorAt(line int, format string, args ...interface{}) error {
+	msg := fmt.Sprintf(format, args...)
+	if line > 0 {
+		return fmt.Errorf("xconfig: line %d: %s", line, msg)
+	}
+	return errors.New("xconfig: " + msg)
+}
+
+// splitKey splits a dotted key into its first segment and the remainder.
+// nested is false when key has no dot.
+func splitKey(key string) (first, rest string, nested bool) {
+	pos := strings.Index(key, ".")
+	if pos < 0 {
+		return strings.TrimSpace(key), "", false
+	}
+	return strings.TrimSpace(key[:pos]), strings.TrimSpace(key[pos+1:]), true
+}
+
+// validateKey reports whether key can be stored and written back to a .conf
+// file without changing its meaning on reload. A key must not be empty, must
+// not contain '=' or line breaks, must not end with ':' or '+' (they would be
+// read back as the := and += operators), and every dotted segment must be
+// non-empty and must not start with '#' or ';' (comment marks).
+func validateKey(key string) error {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return errors.New("key must not be empty")
+	}
+	if strings.ContainsAny(k, "=\n\r") {
+		return fmt.Errorf("key %q must not contain '=' or line breaks", key)
+	}
+	if last := k[len(k)-1]; last == ':' || last == '+' {
+		return fmt.Errorf("key %q must not end with ':' or '+' (assignment operators)", key)
+	}
+	for _, seg := range strings.Split(k, ".") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			return fmt.Errorf("key %q has an empty segment", key)
+		}
+		if seg[0] == '#' || seg[0] == ';' {
+			return fmt.Errorf("key %q: a segment must not start with '#' or ';' (comment marks)", key)
 		}
 	}
 	return nil
 }
 
-// isValidKeyPart reports whether s is a non-empty string that does not contain
-// the '=' character. It is used to distinguish a := or += operator that
-// appears in the key position from a literal occurrence of those character
-// sequences inside a value string (e.g. a URL containing ":=").
-func isValidKeyPart(s string) bool {
-	return len(s) > 0 && !strings.Contains(s, "=")
+// validateValue reports whether value can be written to a .conf file and read
+// back unchanged: strings must not contain line breaks (they would become new
+// lines, i.e. new entries, in the file) and floats must be finite numbers.
+func validateValue(value interface{}) error {
+	switch v := value.(type) {
+	case string:
+		if strings.ContainsAny(v, "\n\r") {
+			return errors.New("string values must not contain line breaks")
+		}
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("float value %v cannot be stored, only finite numbers are supported", v)
+		}
+	}
+	return nil
 }
 
-// needsQuotePrefix reports whether value would be misinterpreted on reload —
-// that is, whether the parser would infer a type other than string for it.
-// When this function returns true, Marshal and SaveFile prepend a '"' character
-// so that a subsequent LoadFile or LoadString call restores the original string
-// type without data loss.
-//
-// The following values require protection: the boolean keywords (yes/true/on,
-// no/none/false/off), bare integers, bare floats, and strings that already
-// begin with a double-quote character.
+// isDecimalNumber reports whether s is made only of the characters of a
+// decimal number (digits, sign, decimal point, exponent). It keeps words such
+// as "nan", "inf" or "infinity" and hexadecimal floats out of the float type.
+func isDecimalNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !strings.ContainsRune("0123456789+-.eE", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// inferValue applies the type inference of the parser to a raw (trimmed) value
+// string and returns the typed value with its type code:
+// a leading '"' forces a string (the '"' is removed); yes/true/on and
+// no/none/false/off are bools; integers are ints; finite decimal numbers are
+// float64; anything else is a string.
+func inferValue(strvalue string) (interface{}, int) {
+	if len(strvalue) > 0 && strvalue[0] == '"' {
+		return strvalue[1:], 1
+	}
+	switch strvalue {
+	case "yes", "true", "on":
+		return true, 4
+	case "no", "none", "false", "off":
+		return false, 4
+	}
+	if intvalue, err := strconv.Atoi(strvalue); err == nil {
+		return intvalue, 2
+	}
+	if isDecimalNumber(strvalue) {
+		if floatvalue, err := strconv.ParseFloat(strvalue, 64); err == nil && !math.IsInf(floatvalue, 0) {
+			return floatvalue, 3
+		}
+	}
+	return strvalue, 1
+}
+
+// needsQuotePrefix reports whether the string s would be misinterpreted on
+// reload — that is, whether the parser would infer a type other than string
+// for it, or would strip its leading '"'. When this function returns true,
+// Marshal and SaveFile prepend a '"' character so that a subsequent LoadFile or
+// LoadString call restores the original string without data loss.
 func needsQuotePrefix(s string) bool {
-	lower := strings.ToLower(s)
-	switch lower {
-	case "yes", "true", "on", "no", "none", "false", "off":
-		return true
-	}
-	if _, err := strconv.Atoi(s); err == nil {
-		return true
-	}
-	if _, err := strconv.ParseFloat(s, 64); err == nil {
-		return true
-	}
-	// A string whose first character is '"' would lose that character if it
-	// were written unprotected, because the parser strips a leading '"'.
 	if len(s) > 0 && s[0] == '"' {
 		return true
 	}
-	return false
+	_, paramtype := inferValue(s)
+	return paramtype != 1
+}
+
+// formatFloat writes a float64 so that the parser reads it back as a float64:
+// the shortest exact representation, with ".0" added when it would otherwise
+// look like an integer (1.0 is written "1.0", not "1").
+func formatFloat(v float64) string {
+	s := strconv.FormatFloat(v, 'g', -1, 64)
+	if !strings.ContainsAny(s, ".eEnN") {
+		s += ".0"
+	}
+	return s
 }
 
 func (c *XConfig) addcomment(line int, comment string) error {
+	c.mInit()
 	id := "#" + strconv.Itoa(line)
+	if _, used := c.Comments[id]; used {
+		c.appendComment(comment)
+		return nil
+	}
 	c.Comments[id] = comment
 	c.Order = append(c.Order, id)
 	return nil
 }
 
-func (c *XConfig) addparam(line int, key string, typeparam int, value interface{}, assignment int) error {
-	pospoint := strings.Index(key, ".")
-	if pospoint >= 0 {
-		firstkey := strings.TrimSpace(key[:pospoint])
-		subkey := strings.TrimSpace(key[pospoint+1:])
-
-		if val, ok := c.Parameters[firstkey]; ok {
-			val.Value.(*XConfig).addparam(line, subkey, typeparam, value, assignment)
-		} else {
-			p := newParam()
-			if err := p.add(21, New(), assignment); err != nil {
-				return err
-			}
-			p.Value.(*XConfig).addparam(line, subkey, typeparam, value, assignment)
-			c.Parameters[firstkey] = *p
-			c.Order = append(c.Order, firstkey)
+// appendComment adds a comment (or blank line) at the end of the Order with a
+// sentinel id that is not used yet. It is used when the comments of a second
+// source are integrated, since their own line numbers may collide.
+func (c *XConfig) appendComment(comment string) {
+	c.mInit()
+	n := len(c.Order) + 1
+	id := "#" + strconv.Itoa(n)
+	for {
+		if _, used := c.Comments[id]; !used {
+			break
 		}
+		n++
+		id = "#" + strconv.Itoa(n)
+	}
+	c.Comments[id] = comment
+	c.Order = append(c.Order, id)
+}
+
+// subconfig returns the sub-XConfig stored under key (a single segment). When
+// the key does not exist and create is true, an empty sub-XConfig is created.
+// It is an error when key already holds a value that is not a sub-configuration.
+// The caller must hold c's write lock (or own c privately).
+func (c *XConfig) subconfig(line int, key string, create bool) (*XConfig, error) {
+	if p, ok := c.Parameters[key]; ok {
+		if sub, ok := p.Value.(*XConfig); ok && sub != nil {
+			return sub, nil
+		}
+		return nil, errorAt(line, "key %q holds a %T value, it cannot be used as a sub-configuration", key, p.Value)
+	}
+	if !create {
+		return nil, nil
+	}
+	sub := New()
+	c.Parameters[key] = Parameter{paramtype: 21, Value: sub}
+	c.Order = append(c.Order, key)
+	return sub, nil
+}
+
+// addparam adds value to the entry for key (dotted paths allowed), building an
+// array when the key already holds a compatible value. Each sub-XConfig on the
+// path is write-locked while it is modified (top-down, after its parent).
+func (c *XConfig) addparam(line int, key string, typeparam int, value interface{}, assignment int) error {
+	c.mInit()
+	first, rest, nested := splitKey(key)
+	if nested {
+		sub, err := c.subconfig(line, first, true)
+		if err != nil {
+			return err
+		}
+		sub.mutex.Lock()
+		defer sub.mutex.Unlock()
+		return sub.addparam(line, rest, typeparam, value, assignment)
+	}
+
+	p, ok := c.Parameters[first]
+	if !ok {
+		c.Parameters[first] = Parameter{paramtype: typeparam, Value: value, assignment: assignment}
+		c.Order = append(c.Order, first)
 		return nil
 	}
-
-	if val, ok := c.Parameters[key]; ok {
-		p := newParam()
-		if err := p.add(val.paramtype, val.Value, assignment); err != nil {
-			return err
-		}
-		if err := p.add(typeparam, value, assignment); err != nil {
-			return err
-		}
-		p.assignment = assignment // preserve operator code for parsemap routing
-		c.Parameters[key] = *p
-	} else {
-		p := newParam()
-		if err := p.add(typeparam, value, assignment); err != nil {
-			return err
-		}
-		p.assignment = assignment // preserve operator code for parsemap routing
-		c.Parameters[key] = *p
-		c.Order = append(c.Order, key)
+	if err := p.add(typeparam, value, assignment); err != nil {
+		return errorAt(line, "key %q: %v", first, err)
 	}
+	p.assignment = assignment // preserve operator code for parsemap routing
+	c.Parameters[first] = p
 	return nil
 }
 
@@ -657,108 +831,69 @@ func (c *XConfig) addparam(line int, key string, typeparam int, value interface{
 // remainder is resolved recursively, creating intermediate sub-configs as
 // needed. This allows callers such as Set("db.host", "localhost") to build the
 // correct nested hierarchy instead of creating a literal "db.host" flat entry.
+// Each sub-XConfig on the path is write-locked while it is modified.
 func (c *XConfig) setparam(line int, key string, typeparam int, value interface{}, assignment int) error {
-	pospoint := strings.Index(key, ".")
-	if pospoint >= 0 {
-		firstkey := strings.TrimSpace(key[:pospoint])
-		subkey := strings.TrimSpace(key[pospoint+1:])
-
-		if val, ok := c.Parameters[firstkey]; ok {
-			return val.Value.(*XConfig).setparam(line, subkey, typeparam, value, assignment)
-		}
-		p := newParam()
-		if err := p.add(21, New(), 0); err != nil {
+	c.mInit()
+	first, rest, nested := splitKey(key)
+	if nested {
+		sub, err := c.subconfig(line, first, true)
+		if err != nil {
 			return err
 		}
-		if err := p.Value.(*XConfig).setparam(line, subkey, typeparam, value, assignment); err != nil {
-			return err
-		}
-		c.Parameters[firstkey] = *p
-		c.Order = append(c.Order, firstkey)
-		return nil
+		sub.mutex.Lock()
+		defer sub.mutex.Unlock()
+		return sub.setparam(line, rest, typeparam, value, assignment)
 	}
 
-	p := newParam()
-	if err := p.add(typeparam, value, assignment); err != nil {
-		return err
+	if _, ok := c.Parameters[first]; !ok {
+		c.Order = append(c.Order, first)
 	}
-	p.assignment = assignment // preserve operator code for parsemap routing
-	if _, ok := c.Parameters[key]; !ok {
-		c.Order = append(c.Order, key)
-	}
-	c.Parameters[key] = *p
+	c.Parameters[first] = Parameter{paramtype: typeparam, Value: value, assignment: assignment}
 	return nil
 }
 
 // parseline parses a single line from a configuration file or string into
 // tempConfig, applying type inference and operator detection.
 //
-// The := and += operators are detected before the plain = sign is searched for,
-// so that key names are never corrupted. For example, "host:=db.example.com"
-// correctly yields key="host", assignment=1 (force-replace), value="db.example.com".
-// A sequence such as "url=http://host:=path" has the operator inside the value
-// portion and is treated as a normal string assignment.
-func (c *XConfig) parseline(line int, data string, merge bool) error {
-	// Empty lines and comment lines are stored verbatim in the Comments map.
-	if len(data) == 0 || data[0] == '#' || data[0] == ';' {
+// The operator is read from the characters just before the first '=' of the
+// line, so key names are never corrupted and an operator inside the value is
+// never detected: "host:=db.example.com" yields key="host", assignment=1
+// (force-replace); "url=http://host:=path" is a normal assignment of the value
+// "http://host:=path"; "a+=b:=c" adds the value "b:=c" to a.
+//
+// Empty lines, lines starting with # or ; (after optional spaces) and lines
+// without '=' are kept as comments. An invalid key (see validateKey) is an error.
+func (c *XConfig) parseline(line int, data string) error {
+	trimmed := strings.TrimLeft(data, " \t")
+	if len(trimmed) == 0 || trimmed[0] == '#' || trimmed[0] == ';' {
 		return c.addcomment(line, data)
 	}
 
-	// Detect := and += before searching for plain =, so the operator
-	// characters are not included in the key or value.
-	assignment := 0
-	parsedata := data // operate on a copy; keep the original for comment fallback
-
-	if idx := strings.Index(parsedata, ":="); idx > 0 {
-		potKey := strings.TrimSpace(parsedata[:idx])
-		if isValidKeyPart(potKey) {
-			assignment = 1                                  // force replace
-			parsedata = parsedata[:idx] + parsedata[idx+1:] // remove ':', keep '='
-		}
-	} else if idx := strings.Index(parsedata, "+="); idx > 0 {
-		potKey := strings.TrimSpace(parsedata[:idx])
-		if isValidKeyPart(potKey) {
-			assignment = 2                                  // force add
-			parsedata = parsedata[:idx] + parsedata[idx+1:] // remove '+', keep '='
-		}
-	}
-
-	posequal := strings.Index(parsedata, "=")
+	posequal := strings.Index(data, "=")
 	if posequal < 0 {
 		return c.addcomment(line, data) // no '=' found → treat as comment
 	}
 
-	key := strings.TrimSpace(parsedata[:posequal])
+	keypart := data[:posequal]
+	assignment := 0
+	if strings.HasSuffix(keypart, ":") {
+		assignment = 1 // force replace
+		keypart = keypart[:len(keypart)-1]
+	} else if strings.HasSuffix(keypart, "+") {
+		assignment = 2 // force add
+		keypart = keypart[:len(keypart)-1]
+	}
+
+	key := strings.TrimSpace(keypart)
 	if len(key) == 0 {
 		return c.addcomment(line, data)
 	}
-
-	var value interface{}
-	var typeparam = 1
-	if len(parsedata) > posequal {
-		strvalue := strings.TrimSpace(parsedata[posequal+1:])
-		value = strvalue
-		if len(strvalue) > 0 && strvalue[0] == '"' {
-			// Leading '"' forces string interpretation; strip the prefix.
-			value = strvalue[1:]
-		} else {
-			if strvalue == "yes" || strvalue == "true" || strvalue == "on" {
-				value = true
-				typeparam = 4
-			} else if strvalue == "no" || strvalue == "none" || strvalue == "false" || strvalue == "off" {
-				value = false
-				typeparam = 4
-			} else {
-				if intvalue, err := strconv.Atoi(strvalue); err == nil {
-					value = intvalue
-					typeparam = 2
-				} else if floatvalue, err := strconv.ParseFloat(strvalue, 64); err == nil {
-					value = floatvalue
-					typeparam = 3
-				}
-			}
-		}
+	if err := validateKey(key); err != nil {
+		return errorAt(line, "%v", err)
 	}
+
+	value, typeparam := inferValue(strings.TrimSpace(data[posequal+1:]))
+
 	// := (force-replace) must call setparam so that a later entry in the same
 	// file/string overwrites any earlier value accumulated in tempConfig.
 	// += (force-add) and plain = both accumulate via addparam.
@@ -770,59 +905,86 @@ func (c *XConfig) parseline(line int, data string, merge bool) error {
 
 // parsemap integrates all entries from data into c.
 //
-// When c is empty (first load), every Parameter is deep-cloned via
-// Parameter.Clone before insertion, preventing the original and the new config
-// from sharing slice backing arrays or sub-XConfig pointers.
+// data must be private to the caller (a temporary parse result or a clone):
+// its maps and values are moved into c, not copied.
 //
-// When c already contains entries (subsequent load or merge), each parameter
-// from data is routed through either setparam (replace semantics) or addparam
-// (append semantics). The routing respects per-entry assignment operators (:=
-// and +=) that were recorded during parsing, overriding the global merge flag
-// where necessary.
+// When c is empty (first load), c takes the content of data as it is.
+//
+// When c already contains entries (subsequent load or merge), the entries of
+// data are integrated in data's order (so the result is deterministic), and
+// data's comments are appended in their place. Each parameter is routed through
+// either setparam (replace semantics) or addparam (append semantics); the
+// routing respects per-entry assignment operators (:= and +=) that were
+// recorded during parsing, overriding the global merge flag where necessary.
+// Sub-configurations present on both sides are integrated leaf by leaf.
+//
+// The first error stops the integration and is returned.
 func (c *XConfig) parsemap(data *XConfig, merge bool) error {
-	if len(c.Parameters) == 0 {
-		// Deep-clone every parameter to avoid aliasing.
-		c.Parameters = make(map[string]Parameter, len(data.Parameters))
-		for k, v := range data.Parameters {
-			c.Parameters[k] = *(&v).Clone()
+	c.mInit()
+	if len(c.Parameters) == 0 && len(c.Order) == 0 {
+		if data.Parameters != nil {
+			c.Parameters = data.Parameters
 		}
-		c.Comments = make(map[string]string, len(data.Comments))
-		for k, v := range data.Comments {
-			c.Comments[k] = v
+		if data.Comments != nil {
+			c.Comments = data.Comments
 		}
-		c.Order = make([]string, len(data.Order))
-		copy(c.Order, data.Order)
-	} else {
-		line := len(c.Order)
-		for p, v := range data.Parameters {
-			// Per-entry operators override the global merge flag.
-			switch v.assignment {
-			case 1: // := — force replace regardless of merge mode
-				c.setparam(line, p, v.paramtype, v.Value, v.assignment)
-			case 2: // += — force add regardless of merge mode
-				c.addparam(line, p, v.paramtype, v.Value, v.assignment)
-			default:
-				if merge {
-					c.addparam(line, p, v.paramtype, v.Value, v.assignment)
-				} else {
-					c.setparam(line, p, v.paramtype, v.Value, v.assignment)
-				}
-			}
-		}
-		c.Multiple = true
+		c.Order = data.Order
+		return nil
 	}
+
+	for _, key := range data.Order {
+		if len(key) == 0 {
+			continue
+		}
+		if key[0] == '#' {
+			c.appendComment(data.Comments[key])
+			continue
+		}
+		v, ok := data.Parameters[key]
+		if !ok {
+			continue // key listed in Order without a parameter: nothing to integrate
+		}
+		if err := c.integrate(key, v, merge); err != nil {
+			return err
+		}
+	}
+	c.Multiple = true
 	return nil
 }
 
+// integrate puts the parameter v of a private source under key in c, following
+// the Load (replace) or Merge (add) semantics and the per-entry operators.
+func (c *XConfig) integrate(key string, v Parameter, merge bool) error {
+	if newsub, ok := v.Value.(*XConfig); ok {
+		if existing, exists := c.Parameters[key]; exists {
+			if sub, ok := existing.Value.(*XConfig); ok && sub != nil {
+				// Both sides are sub-configurations: integrate leaf by leaf, so a
+				// Load of "db.port" replaces db.port and keeps db.host.
+				sub.mutex.Lock()
+				defer sub.mutex.Unlock()
+				if err := sub.parsemap(newsub, merge); err != nil {
+					return fmt.Errorf("xconfig: in sub-configuration %q: %w", key, err)
+				}
+				return nil
+			}
+			if merge {
+				return errorAt(0, "key %q holds a %T value, a sub-configuration cannot be merged into it", key, existing.Value)
+			}
+		}
+		return c.setparam(0, key, 21, newsub, 0)
+	}
+
+	if v.assignment == 1 || (v.assignment == 0 && !merge) {
+		return c.setparam(0, key, v.paramtype, v.Value, v.assignment)
+	}
+	return c.addparam(0, key, v.paramtype, v.Value, v.assignment)
+}
+
 // loadandparse opens filename, reads it line by line, and integrates its
-// entries into c according to merge. Path traversal is rejected before the
-// file is opened.
+// entries into c according to merge. The path is used as it is (see LoadFile).
 func (c *XConfig) loadandparse(filename string, merge bool) error {
 	if len(filename) == 0 {
 		return nil
-	}
-	if err := validatePath(filename); err != nil {
-		return err
 	}
 	file, err := os.Open(filename)
 	if err != nil {
@@ -834,17 +996,15 @@ func (c *XConfig) loadandparse(filename string, merge bool) error {
 	scanner := bufio.NewScanner(file)
 	ln := 1
 	for scanner.Scan() {
-		line := scanner.Text()
-		if err := tempConfig.parseline(ln, line, merge); err != nil {
-			return err
+		if err := tempConfig.parseline(ln, scanner.Text()); err != nil {
+			return fmt.Errorf("%w (file %s)", err, filename)
 		}
 		ln++
 	}
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	c.parsemap(tempConfig, merge)
-	return nil
+	return c.parsemap(tempConfig, merge)
 }
 
 func (c *XConfig) parsestring(data string, merge bool) error {
@@ -855,8 +1015,7 @@ func (c *XConfig) parsestring(data string, merge bool) error {
 	scanner := bufio.NewScanner(strings.NewReader(data))
 	line := 1
 	for scanner.Scan() {
-		row := scanner.Text()
-		if err := tempConfig.parseline(line, row, merge); err != nil {
+		if err := tempConfig.parseline(line, scanner.Text()); err != nil {
 			return err
 		}
 		line++
@@ -864,8 +1023,7 @@ func (c *XConfig) parsestring(data string, merge bool) error {
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	c.parsemap(tempConfig, merge)
-	return nil
+	return c.parsemap(tempConfig, merge)
 }
 
 // ── String representation ─────────────────────────────────────────────────────
@@ -930,10 +1088,24 @@ func (c *XConfig) GoString() string {
 //	// db.GetString("host") → "db.example.com"
 //	// db.GetInt("port")    → 5432
 //
-// Set is a no-op when key is the empty string.
+// Set cannot return an error (its signature is fixed by xcore.XDatasetDef), so
+// when the key or the value cannot be stored, the error is written to the
+// standard log and the configuration is not modified. This happens when the key
+// is invalid (empty, empty dotted segment, containing '=' or a line break,
+// starting with '#' or ';', ending with ':' or '+'), when a string value
+// contains a line break, when a float is not a finite number, or when a dotted
+// path goes through a key that holds a plain value.
+//
+// The stored entry has the default assignment, so when this XConfig is later
+// used as the source of MergeXConfig its values are added, not forced.
 func (c *XConfig) Set(key string, value interface{}) {
-	if len(key) == 0 {
-		return // empty keys are silently ignored
+	if err := validateKey(key); err != nil {
+		log.Printf("xconfig.XConfig.Set: %v (value ignored)", err)
+		return
+	}
+	if err := validateValue(value); err != nil {
+		log.Printf("xconfig.XConfig.Set: key %q: %v (value ignored)", key, err)
+		return
 	}
 	var valuetype int
 	switch value.(type) {
@@ -948,7 +1120,9 @@ func (c *XConfig) Set(key string, value interface{}) {
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.setparam(0, key, valuetype, value, 1)
+	if err := c.setparam(0, key, valuetype, value, 0); err != nil {
+		log.Printf("xconfig.XConfig.Set: %v (value ignored)", err)
+	}
 }
 
 // Add appends value to the entry for key, building a typed slice when the key
@@ -970,10 +1144,15 @@ func (c *XConfig) Set(key string, value interface{}) {
 //	ports, _ := xc.GetIntCollection("port")
 //	// ports == []int{8080, 8081}
 //
-// Add returns a non-nil error when key is the empty string.
+// Add accepts dotted paths like Set. It returns a non-nil error, and does not
+// modify the configuration, when the key is invalid (see Set), when a string
+// value contains a line break or a float is not a finite number.
 func (c *XConfig) Add(key string, value interface{}) error {
-	if len(key) == 0 {
-		return errors.New("xconfig: key must not be empty")
+	if err := validateKey(key); err != nil {
+		return fmt.Errorf("xconfig: %w", err)
+	}
+	if err := validateValue(value); err != nil {
+		return fmt.Errorf("xconfig: key %q: %w", key, err)
 	}
 	var valuetype int
 	switch value.(type) {
@@ -998,12 +1177,38 @@ func (c *XConfig) Add(key string, value interface{}) error {
 // Order, so subsequent calls to Marshal, SaveFile, String, and iteration via
 // Order will not include it.
 //
+// Dotted paths remove an entry of a sub-configuration (the sub-configuration
+// itself is kept, even when it becomes empty):
+//
 //	xc.Set("temp", "scratch")
 //	xc.Del("temp")
 //	_, exists := xc.Get("temp")  // exists == false
+//
+//	xc.Del("database.port")      // removes port from the "database" sub-config
 func (c *XConfig) Del(key string) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
+	c.delparam(key)
+}
+
+// delparam is Del without locking c; each sub-XConfig on a dotted path is
+// write-locked while its entry is removed.
+func (c *XConfig) delparam(key string) {
+	_, isParam := c.Parameters[key]
+	_, isComment := c.Comments[key]
+	if !isParam && !isComment {
+		first, rest, nested := splitKey(key)
+		if nested {
+			if p, ok := c.Parameters[first]; ok {
+				if sub, ok := p.Value.(*XConfig); ok && sub != nil {
+					sub.mutex.Lock()
+					sub.delparam(rest)
+					sub.mutex.Unlock()
+				}
+			}
+		}
+		return
+	}
 
 	delete(c.Parameters, key)
 	delete(c.Comments, key)
@@ -1020,9 +1225,33 @@ func (c *XConfig) Del(key string) {
 
 // ── Public API — read operations ─────────────────────────────────────────────
 
+// lookup returns the value stored under key, read-locking c. A key that does
+// not exist literally is resolved as a dotted path through the sub-XConfigs,
+// each one read-locked in turn (top-down, after its parent). Slice values are
+// returned as copies, so the caller can never modify the stored data without
+// going through the locks.
+func (c *XConfig) lookup(key string) (interface{}, bool) {
+	c.mutex.RLock()
+	defer c.mutex.RUnlock()
+	if p, ok := c.Parameters[key]; ok {
+		return copyValue(p.Value), true
+	}
+	first, rest, nested := splitKey(key)
+	if !nested {
+		return nil, false
+	}
+	if p, ok := c.Parameters[first]; ok {
+		if sub, ok := p.Value.(*XConfig); ok && sub != nil {
+			return sub.lookup(rest)
+		}
+	}
+	return nil, false
+}
+
 // Get returns the raw value stored under key and a boolean indicating whether
 // the key was found. The concrete type of the returned interface{} is one of:
 // string, int, float64, bool, []string, []int, []float64, []bool, or *XConfig.
+// Arrays are returned as copies. key can be a dotted path (database.port).
 //
 // Returns (nil, false) when the key does not exist.
 //
@@ -1031,10 +1260,8 @@ func (c *XConfig) Del(key string) {
 //	    fmt.Printf("%T\n", v) // "int"
 //	}
 func (c *XConfig) Get(key string) (interface{}, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		return val.Value, true
+	if value, ok := c.lookup(key); ok {
+		return value, true
 	}
 	return nil, false
 }
@@ -1052,10 +1279,8 @@ func (c *XConfig) Get(key string) (interface{}, bool) {
 //	    host, _ := ds.GetString("host")  // "localhost"
 //	}
 func (c *XConfig) GetDataset(key string) (xcore.XDatasetDef, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		if xc, ok := val.Value.(*XConfig); ok {
+	if value, ok := c.lookup(key); ok {
+		if xc, ok := value.(*XConfig); ok {
 			return xc, true
 		}
 	}
@@ -1066,10 +1291,8 @@ func (c *XConfig) GetDataset(key string) (xcore.XDatasetDef, bool) {
 // Returns (nil, false) when the key does not exist or its value does not
 // implement that interface.
 func (c *XConfig) GetCollection(key string) (xcore.XDatasetCollectionDef, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		if col, ok := val.Value.(xcore.XDatasetCollectionDef); ok {
+	if value, ok := c.lookup(key); ok {
+		if col, ok := value.(xcore.XDatasetCollectionDef); ok {
 			return col, true
 		}
 	}
@@ -1086,10 +1309,8 @@ func (c *XConfig) GetCollection(key string) (xcore.XDatasetCollectionDef, bool) 
 //	xc.Set("port", 8080)
 //	port, ok := xc.GetString("port")     // "8080", true (int → string)
 func (c *XConfig) GetString(key string) (string, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case string:
 			return v, true
 		default:
@@ -1112,10 +1333,8 @@ func (c *XConfig) GetString(key string) (string, bool) {
 //	xc.Set("enabled", true)
 //	e, ok := xc.GetInt("enabled")   // 1, true (bool → int)
 func (c *XConfig) GetInt(key string) (int, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case int:
 			return v, true
 		case float64:
@@ -1141,10 +1360,8 @@ func (c *XConfig) GetInt(key string) (int, bool) {
 //	xc.Set("count", 7)
 //	n, ok := xc.GetFloat("count")   // 7.0,  true (int widened)
 func (c *XConfig) GetFloat(key string) (float64, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case float64:
 			return v, true
 		case int:
@@ -1172,10 +1389,8 @@ func (c *XConfig) GetFloat(key string) (float64, bool) {
 //	xc.Set("factor", 2.5)
 //	f, ok := xc.GetBool("factor")   // true,  true (non-zero float → true)
 func (c *XConfig) GetBool(key string) (bool, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case bool:
 			return v, true
 		case int:
@@ -1197,10 +1412,8 @@ func (c *XConfig) GetBool(key string) (bool, bool) {
 //	xc.Set("deadline", deadline)
 //	t, ok := xc.GetTime("deadline")  // deadline, true
 func (c *XConfig) GetTime(key string) (time.Time, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		if t, ok := val.Value.(time.Time); ok {
+	if value, ok := c.lookup(key); ok {
+		if t, ok := value.(time.Time); ok {
 			return t, true
 		}
 	}
@@ -1223,10 +1436,8 @@ func (c *XConfig) GetTime(key string) (time.Time, bool) {
 //	envs, ok := xc.GetStringCollection("env")
 //	// envs == []string{"production"}, ok == true
 func (c *XConfig) GetStringCollection(key string) ([]string, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case []string:
 			return v, true
 		case string:
@@ -1247,10 +1458,8 @@ func (c *XConfig) GetStringCollection(key string) ([]string, bool) {
 //	flags, ok := xc.GetBoolCollection("flag")
 //	// flags == []bool{true, false, true}, ok == true
 func (c *XConfig) GetBoolCollection(key string) ([]bool, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case []bool:
 			return v, true
 		case bool:
@@ -1271,10 +1480,8 @@ func (c *XConfig) GetBoolCollection(key string) ([]bool, bool) {
 //	ports, ok := xc.GetIntCollection("port")
 //	// ports == []int{8080, 8081, 8082}, ok == true
 func (c *XConfig) GetIntCollection(key string) ([]int, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case []int:
 			return v, true
 		case int:
@@ -1295,10 +1502,8 @@ func (c *XConfig) GetIntCollection(key string) ([]int, bool) {
 //	ratios, ok := xc.GetFloatCollection("ratio")
 //	// ratios == []float64{0.25, 0.50, 0.75}, ok == true
 func (c *XConfig) GetFloatCollection(key string) ([]float64, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case []float64:
 			return v, true
 		case float64:
@@ -1312,10 +1517,8 @@ func (c *XConfig) GetFloatCollection(key string) ([]float64, bool) {
 // time.Time value is wrapped in a one-element slice. Returns (nil, false) when
 // the key does not exist or holds an incompatible type.
 func (c *XConfig) GetTimeCollection(key string) ([]time.Time, bool) {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		switch v := val.Value.(type) {
+	if value, ok := c.lookup(key); ok {
+		switch v := value.(type) {
 		case []time.Time:
 			return v, true
 		case time.Time:
@@ -1368,10 +1571,8 @@ func (c *XConfig) Clone() xcore.XDatasetDef {
 //	    tls,  _ := db.GetBool("tls")     // true
 //	}
 func (c *XConfig) GetConfig(key string) *XConfig {
-	c.mutex.RLock()
-	defer c.mutex.RUnlock()
-	if val, ok := c.Parameters[key]; ok {
-		if xc, ok := val.Value.(*XConfig); ok {
+	if value, ok := c.lookup(key); ok {
+		if xc, ok := value.(*XConfig); ok {
 			return xc
 		}
 	}
@@ -1393,12 +1594,11 @@ func (c *XConfig) GetConfig(key string) *XConfig {
 //	host, _ := xc.GetString("host")
 //	port, _ := xc.GetInt("port")
 //
-// LoadFile returns an error if filename contains a path-traversal sequence
-// (".."), if the file cannot be opened, or if any line cannot be parsed.
+// The filename is used as it is (relative paths to parent directories are
+// accepted). LoadFile returns an error if the file cannot be opened, if any line
+// cannot be parsed (the error gives the line number), or if a value cannot be
+// combined with the existing one.
 func (c *XConfig) LoadFile(filename string) error {
-	if err := validatePath(filename); err != nil {
-		return err
-	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	return c.loadandparse(filename, false)
@@ -1416,12 +1616,10 @@ func (c *XConfig) LoadFile(filename string) error {
 //	// Per-entry operators still take effect inside a merge:
 //	// "host:=override.example.com" in local.conf will always replace host.
 //
-// MergeFile returns an error if filename contains a path-traversal sequence,
-// if the file cannot be opened, or if any line cannot be parsed.
+// The filename is used as it is. MergeFile returns an error if the file cannot
+// be opened, if any line cannot be parsed (the error gives the line number), or
+// if a value cannot be combined with the existing one.
 func (c *XConfig) MergeFile(filename string) error {
-	if err := validatePath(filename); err != nil {
-		return err
-	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	return c.loadandparse(filename, true)
@@ -1474,9 +1672,12 @@ func (c *XConfig) LoadXConfig(data *XConfig) error {
 	if data == nil {
 		return nil
 	}
+	// Deep copy taken under data's read lock, before locking c: c never shares
+	// memory with data, and c.LoadXConfig(c) does not deadlock.
+	src := data.Clone().(*XConfig)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.parsemap(data, false)
+	return c.parsemap(src, false)
 }
 
 // MergeXConfig merges all entries from src into c. Existing entries are
@@ -1494,9 +1695,12 @@ func (c *XConfig) MergeXConfig(data *XConfig) error {
 	if data == nil {
 		return nil
 	}
+	// Deep copy taken under data's read lock, before locking c: c never shares
+	// memory with data, and c.MergeXConfig(c) does not deadlock.
+	src := data.Clone().(*XConfig)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.parsemap(data, true)
+	return c.parsemap(src, true)
 }
 
 // ── Serialisation ─────────────────────────────────────────────────────────────
@@ -1506,6 +1710,9 @@ func (c *XConfig) MergeXConfig(data *XConfig) error {
 // parser on reload (boolean keywords, numeric literals, strings starting with
 // '"') are written with a leading '"' character to preserve their type.
 // Empty sentinel keys in Order are skipped to prevent index-out-of-range panics.
+// Floats are always written with a decimal point (1.0, not 1) so that they are
+// read back as float64. Each sub-XConfig is read-locked while it is written;
+// an empty sub-XConfig writes nothing (not even an empty line).
 func (c *XConfig) buildLevel(prefix string) string {
 	sdata := []string{}
 	for _, val := range c.Order {
@@ -1515,8 +1722,13 @@ func (c *XConfig) buildLevel(prefix string) string {
 		if val[0] == '#' {
 			sdata = append(sdata, c.Comments[val])
 		} else {
-			param := c.Parameters[val]
+			param, ok := c.Parameters[val]
+			if !ok {
+				continue // key listed in Order without a parameter: nothing to write
+			}
 			switch param.paramtype {
+			case 3: // float64 — always with a decimal point
+				sdata = append(sdata, prefix+val+"="+formatFloat(param.Value.(float64)))
 			case 1: // string — protect ambiguous values with a leading '"'
 				strval := param.Value.(string)
 				if needsQuotePrefix(strval) {
@@ -1538,14 +1750,23 @@ func (c *XConfig) buildLevel(prefix string) string {
 				}
 			case 13: // []float64
 				for _, v := range param.Value.([]float64) {
-					sdata = append(sdata, prefix+val+"="+fmt.Sprint(v))
+					sdata = append(sdata, prefix+val+"="+formatFloat(v))
 				}
 			case 14: // []bool
 				for _, v := range param.Value.([]bool) {
 					sdata = append(sdata, prefix+val+"="+fmt.Sprint(v))
 				}
 			case 21: // nested sub-XConfig — recurse with extended prefix
-				sdata = append(sdata, param.Value.(*XConfig).buildLevel(prefix+val+"."))
+				sub, ok := param.Value.(*XConfig)
+				if !ok || sub == nil {
+					continue
+				}
+				sub.mutex.RLock()
+				subdata := sub.buildLevel(prefix + val + ".")
+				sub.mutex.RUnlock()
+				if subdata != "" {
+					sdata = append(sdata, subdata)
+				}
 			default:
 				sdata = append(sdata, prefix+val+"="+fmt.Sprint(param.Value))
 			}
@@ -1596,12 +1817,9 @@ func (c *XConfig) Marshal() string {
 //	    log.Fatal(err)
 //	}
 //
-// SaveFile returns an error if filename contains a path-traversal sequence or
-// if the file cannot be written.
+// The filename is used as it is. SaveFile returns an error if the file cannot
+// be written.
 func (c *XConfig) SaveFile(filename string) error {
-	if err := validatePath(filename); err != nil {
-		return err
-	}
 	c.mutex.RLock()
 	data := c.buildLevel("") + "\n"
 	c.mutex.RUnlock()

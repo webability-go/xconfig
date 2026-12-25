@@ -17,13 +17,34 @@ Manuals are available on godoc.org [![GoDoc](https://godoc.org/github.com/webabi
 TO DO:
 ======
 - Add Time ? Other types of int32, int64, float32, runes etc ?
-- Merge vs load to load more than 1 file (pending)
 - Add a flag when it's a multiple load to warn a "save"
 - Add error control con Get* for type conversions (if the type is different as expected)
-- Log errors into official log
 
 Version Changes Control
 =======================
+
+v0.5.2 - 2026-12-04
+-----------------------
+* BEHAVIOR CHANGES (check them before upgrading from v0.5.1):
+  - LoadFile, MergeFile and SaveFile accept again paths with ".." (relative paths to parent directories), as v0.4.3 did. Configuration files are local and trusted; validating a path built from external input is the caller's responsibility.
+  - Errors are not discarded anymore: a type conflict inside a sub-configuration (a.b=1 then a.b=true), a value after a sub-configuration with the same key (a.b=1 then a=5), an invalid key (.a=1, a..b=1) or a value that cannot be combined during a Load/Merge now make Load*/Merge* return an error with the line number. Set, which cannot return an error, writes it to the standard log.
+  - Load into a non-empty config integrates sub-configurations leaf by leaf: loading "db.port=2" replaces db.port and keeps db.host (before, the whole "db" sub-configuration was replaced).
+  - Only finite decimal numbers are inferred as float64: nan, inf, infinity (any case) and hexadecimal floats are now strings (name=Nan was stored as NaN).
+  - Floats are written with a decimal point (ratio=1.0 instead of ratio=1), so they are read back as float64 and not as int.
+  - Values put with Set have the default assignment: when that config is the source of MergeXConfig, they are added like any other value (before they always replaced).
+  - Set/Add reject keys that cannot be written back to a file (empty, empty dotted segment, containing '=' or a line break, a segment starting with '#' or ';', ending with ':' or '+'), strings containing a line break (they injected new entries in the saved file) and non-finite floats.
+* Fixes:
+  - "a=5" followed by "a.b=1" (in a file or with Set) does not panic anymore, it is an error.
+  - Load*/Merge* into a non-empty config keep the order of the source (it was the random order of a Go map, so SaveFile produced a different file each time) and keep the comments of the source.
+  - LoadXConfig/MergeXConfig work on a deep copy of the source: the destination never shares arrays or sub-configurations with it, the source is read under its lock, and a config can be merged into itself.
+  - Get*, Del and GetConfig accept dotted paths, like Set and Add.
+  - Every sub-configuration is locked when it is modified or read through its parent, so the *XConfig returned by GetConfig can be used concurrently.
+  - The getters return copies of the stored arrays.
+  - The zero value XConfig{} is usable (the maps are created on the first write).
+  - The := and += operators are read just before the first '=' only (a+=b:=c adds "b:=c" to a); indented comment lines stay comments.
+  - An emptied sub-configuration does not write an empty line anymore.
+- go.mod: xcore v2.5.0.
+- TestSaveFilePermissions is skipped on Windows (no unix permission bits); new regression tests for all the above.
 
 v0.5.1 - 2026-07-08
 -----------------------
