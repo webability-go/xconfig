@@ -11,9 +11,13 @@ package xconfig
 //   go test -race ./...
 
 import (
+	"bytes"
 	"fmt"
+	"log"
+	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -816,6 +820,9 @@ language.es.cancel=Cancelar
 // TestSaveFilePermissions verifies FIX 2.1: saved files have permissions 0644
 // (octal), not the broken 0x644 (hex) that was in the original code.
 func TestSaveFilePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix permission bits are not supported on windows")
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.conf")
 
@@ -885,37 +892,38 @@ func TestSaveFileForcedStringRoundTrip(t *testing.T) {
 	}
 }
 
-// TestPathTraversalPrevention verifies FIX 2.3: LoadFile and SaveFile reject
-// paths that would traverse above the current directory.
-func TestPathTraversalPrevention(t *testing.T) {
+// TestRelativeParentPathsAllowed verifies (v0.5.2) that LoadFile, MergeFile and
+// SaveFile accept paths with ".." segments again, as v0.4.3 did: configuration
+// files are local and trusted, and relative paths to a parent directory are
+// needed. (v0.5.0/v0.5.1 rejected them.) Everything is written inside a
+// temporary directory.
+func TestRelativeParentPathsAllowed(t *testing.T) {
+	// relative path through the parent of the package directory
 	conf := New()
-
-	traversalPaths := []string{
-		"../../etc/passwd",
-		"../secret.conf",
-		"a/../../etc/shadow",
-		"./../outside.conf",
+	if err := conf.LoadFile("../xconfig/testunit/a.conf"); err != nil {
+		t.Fatalf("LoadFile with a relative ../ path: %v", err)
 	}
-	for _, p := range traversalPaths {
-		if err := conf.LoadFile(p); err == nil {
-			t.Errorf("FIX 2.3 FAILED: LoadFile(%q) should return error for path traversal", p)
-		}
-		if err := conf.SaveFile(p); err == nil {
-			t.Errorf("FIX 2.3 FAILED: SaveFile(%q) should return error for path traversal", p)
-		}
+	if err := conf.MergeFile("./testunit/../testunit/b.conf"); err != nil {
+		t.Fatalf("MergeFile with a ../ segment: %v", err)
 	}
 
-	// Normal relative and absolute paths must still be accepted (they'll fail
-	// with a "no such file" error, not a traversal error).
-	safePaths := []string{
-		"testunit/a.conf",
-		"./testunit/a.conf",
+	// save and reload through a ".." segment, inside a temporary directory
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0755); err != nil {
+		t.Fatal(err)
 	}
-	for _, p := range safePaths {
-		err := conf.LoadFile(p)
-		if err != nil && strings.Contains(err.Error(), "path traversal") {
-			t.Errorf("FIX 2.3: safe path %q wrongly rejected as traversal: %v", p, err)
-		}
+	path := dir + string(os.PathSeparator) + "sub" + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "saved.conf"
+	out := New()
+	out.Set("host", "localhost")
+	if err := out.SaveFile(path); err != nil {
+		t.Fatalf("SaveFile with a ../ segment: %v", err)
+	}
+	back := New()
+	if err := back.LoadFile(filepath.Join(dir, "saved.conf")); err != nil {
+		t.Fatalf("the file was not written where expected: %v", err)
+	}
+	if v, _ := back.GetString("host"); v != "localhost" {
+		t.Errorf("host after save/reload through ../: got %q", v)
 	}
 }
 
@@ -1144,11 +1152,16 @@ func TestAddIncompatibleTypeRejectsNonScalar(t *testing.T) {
 // ── SECTION 16: Empty key validation  (FIX 4.8) ──────────────────────────────
 // ═══════════════════════════════════════════════════════════════════════════════
 
-// TestEmptyKeySetIsNoOp verifies FIX 4.8: Set("", v) is silently ignored
-// and does not add an empty entry that would later cause a panic.
+// TestEmptyKeySetIsNoOp verifies FIX 4.8: Set("", v) is ignored and does not
+// add an empty entry that would later cause a panic. Since v0.5.2 the error is
+// written to the standard log instead of being silently discarded.
 func TestEmptyKeySetIsNoOp(t *testing.T) {
+	logbuf := captureLog(t)
 	conf := New()
 	conf.Set("", "value") // must not panic, must not add entry
+	if !strings.Contains(logbuf.String(), "key must not be empty") {
+		t.Errorf("empty key error was not logged, log=%q", logbuf.String())
+	}
 
 	if _, ok := conf.Parameters[""]; ok {
 		t.Error("FIX 4.8 FAILED: empty key should not be added to Parameters")
@@ -1427,5 +1440,407 @@ func TestEmptyLinePreservedAsComment(t *testing.T) {
 	m := conf.Marshal()
 	if !strings.Contains(m, "a=1") || !strings.Contains(m, "b=2") {
 		t.Errorf("values missing from marshal: %q", m)
+	}
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ── SECTION v0.5.2: regression tests ─────────────────────────────────────────
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// captureLog redirects the standard log to a buffer for the rest of the test
+// (restored by t.Cleanup), to check that an error was logged and keep the
+// `go test` output clean.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	return &buf
+}
+
+// noPanic runs f and fails the test if it panics.
+func noPanic(t *testing.T, name string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s: unexpected panic: %v", name, r)
+		}
+	}()
+	f()
+}
+
+// 1. A plain value followed by a dotted key using it as a sub-config used to panic.
+func TestV052ScalarThenDottedIsAnError(t *testing.T) {
+	noPanic(t, "LoadString", func() {
+		err := New().LoadString("a=5\na.b=1\n")
+		if err == nil || !strings.Contains(err.Error(), "line 2") {
+			t.Errorf("expected an error on line 2, got %v", err)
+		}
+	})
+	noPanic(t, "Set", func() {
+		logbuf := captureLog(t)
+		c := New()
+		c.Set("a", 5)
+		c.Set("a.b", 1)
+		if !strings.Contains(logbuf.String(), "cannot be used as a sub-configuration") {
+			t.Errorf("Set error not logged, log=%q", logbuf.String())
+		}
+		if v, _ := c.Get("a"); v != 5 {
+			t.Errorf("a must keep its value, got %v", v)
+		}
+	})
+}
+
+// 2. Errors that used to be discarded silently are now returned (or logged by Set).
+func TestV052ErrorsAreNotDiscarded(t *testing.T) {
+	cases := []struct{ name, first, second string }{
+		{"value after sub-config, same file", "a.b=1\na=5\n", ""},
+		{"type conflict inside a sub-config", "a.b=1\na.b=true\n", ""},
+		{"type conflict in a merge", "x=1\n", "x=true\n"},
+		{"type conflict inside a sub-config in a merge", "db.port=1\n", "db.port=yes\n"},
+		{"sub-config merged into a value", "db=1\n", "db.port=1\n"},
+	}
+	for _, tc := range cases {
+		c := New()
+		err := c.LoadString(tc.first)
+		if tc.second != "" {
+			if err != nil {
+				t.Fatalf("%s: first load: %v", tc.name, err)
+			}
+			err = c.MergeString(tc.second)
+		}
+		if err == nil {
+			t.Errorf("%s: expected an error, got nil", tc.name)
+		}
+	}
+}
+
+// 3. Loading or merging into a non-empty config keeps the source order (not the
+// random map order) and keeps the comments of the source.
+func TestV052MergeKeepsSourceOrderAndComments(t *testing.T) {
+	want := ""
+	for i := 0; i < 30; i++ {
+		c := New()
+		if err := c.LoadString("x=1\n"); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.MergeString("# second file\nk1=1\nk2=2\nk3=3\nk4=4\nk5=5\n"); err != nil {
+			t.Fatal(err)
+		}
+		got := c.Marshal()
+		if i == 0 {
+			want = got
+			continue
+		}
+		if got != want {
+			t.Fatalf("non deterministic Marshal after a merge:\n%s\n---\n%s", want, got)
+		}
+	}
+	if want != "x=1\n# second file\nk1=1\nk2=2\nk3=3\nk4=4\nk5=5\n" {
+		t.Errorf("unexpected Marshal after merge: %q", want)
+	}
+}
+
+// 4. LoadXConfig / MergeXConfig into a non-empty config never share memory
+// with the source, and a config can be merged into itself.
+func TestV052XConfigSourcesAreCopied(t *testing.T) {
+	src := New()
+	if err := src.LoadString("tag=a\ntag=b\ndb.host=h\n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, merge := range []bool{false, true} {
+		dst := New()
+		dst.LoadString("x=1\n")
+		var err error
+		if merge {
+			err = dst.MergeXConfig(src)
+		} else {
+			err = dst.LoadXConfig(src)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		dst.Set("db.host", "CHANGED")
+		if err := dst.Add("tag", "c"); err != nil {
+			t.Fatal(err)
+		}
+		if h, _ := src.GetString("db.host"); h != "h" {
+			t.Errorf("merge=%v: source sub-config modified through the destination: %q", merge, h)
+		}
+		if tags, _ := src.GetStringCollection("tag"); len(tags) != 2 {
+			t.Errorf("merge=%v: source array modified through the destination: %v", merge, tags)
+		}
+	}
+
+	self := New()
+	self.LoadString("n=1\n")
+	done := make(chan error, 1)
+	go func() { done <- self.MergeXConfig(self) }()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := self.GetIntCollection("n"); len(n) != 2 {
+		t.Errorf("self merge: expected [1 1], got %v", n)
+	}
+}
+
+// 5. A value with a line break would inject new entries into the saved file.
+func TestV052LineBreakValuesAreRejected(t *testing.T) {
+	logbuf := captureLog(t)
+	c := New()
+	c.Set("name", "bob\nadmin=true")
+	if _, ok := c.Get("name"); ok {
+		t.Error("a value with a line break must not be stored")
+	}
+	if !strings.Contains(logbuf.String(), "line breaks") {
+		t.Errorf("error not logged, log=%q", logbuf.String())
+	}
+	if err := c.Add("name", "bob\r\nadmin=true"); err == nil {
+		t.Error("Add with a line break must return an error")
+	}
+	if strings.Contains(c.Marshal(), "admin") {
+		t.Errorf("injected entry in the output: %q", c.Marshal())
+	}
+}
+
+// 6. Floats keep their type through Marshal / LoadString.
+func TestV052FloatRoundTrip(t *testing.T) {
+	c := New()
+	if err := c.LoadString("ratio=1.0\nbig=1e21\nlist=1.0\nlist=2.5\n"); err != nil {
+		t.Fatal(err)
+	}
+	text := c.Marshal()
+	if !strings.Contains(text, "ratio=1.0\n") || !strings.Contains(text, "list=1.0\n") {
+		t.Errorf("floats must be written with a decimal point: %q", text)
+	}
+	c2 := New()
+	if err := c2.LoadString(text); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"ratio", "big", "list"} {
+		v1, _ := c.Get(key)
+		v2, _ := c2.Get(key)
+		if fmt.Sprintf("%T %v", v1, v1) != fmt.Sprintf("%T %v", v2, v2) {
+			t.Errorf("%s: %T %v became %T %v", key, v1, v1, v2, v2)
+		}
+	}
+}
+
+// 7. Words such as Nan, Inf or Infinity (and hexadecimal floats) are strings,
+// and non-finite floats cannot be stored.
+func TestV052NanInfAreStrings(t *testing.T) {
+	c := New()
+	if err := c.LoadString("name=Nan\nmode=inf\nx=Infinity\nh=0x1p3\n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"name", "mode", "x", "h"} {
+		if v, _ := c.Get(key); fmt.Sprintf("%T", v) != "string" {
+			t.Errorf("%s: expected a string, got %T(%v)", key, v, v)
+		}
+	}
+	c2 := New()
+	c2.LoadString(c.Marshal())
+	if v, _ := c2.Get("name"); v != "Nan" {
+		t.Errorf("round trip of name=Nan: %T(%v)", v, v)
+	}
+
+	logbuf := captureLog(t)
+	c.Set("f", math.NaN())
+	if _, ok := c.Get("f"); ok || !strings.Contains(logbuf.String(), "finite") {
+		t.Errorf("Set(NaN) must be rejected and logged, log=%q", logbuf.String())
+	}
+	if err := c.Add("f", math.Inf(1)); err == nil {
+		t.Error("Add(+Inf) must return an error")
+	}
+}
+
+// 8. Get*, Del accept dotted paths, like Set and Add.
+func TestV052DottedGetAndDel(t *testing.T) {
+	c := New()
+	c.Set("db.host", "localhost")
+	c.Set("db.port", 5432)
+	c.Set("db.tls.on", true)
+	if v, ok := c.Get("db.host"); !ok || v != "localhost" {
+		t.Errorf("Get(db.host) = %v, %v", v, ok)
+	}
+	if v, ok := c.GetInt("db.port"); !ok || v != 5432 {
+		t.Errorf("GetInt(db.port) = %v, %v", v, ok)
+	}
+	if v, ok := c.GetBool("db.tls.on"); !ok || !v {
+		t.Errorf("GetBool(db.tls.on) = %v, %v", v, ok)
+	}
+	if c.GetConfig("db.tls") == nil {
+		t.Error("GetConfig(db.tls) must find the nested sub-config")
+	}
+	if _, ok := c.Get("db.nothing"); ok {
+		t.Error("Get(db.nothing) must not exist")
+	}
+	if _, ok := c.Get("db.host.x"); ok {
+		t.Error("Get through a plain value must not exist")
+	}
+	c.Del("db.host")
+	if _, ok := c.Get("db.host"); ok {
+		t.Error("Del(db.host) did not remove the entry")
+	}
+	if strings.Contains(c.Marshal(), "db.host") {
+		t.Errorf("db.host still in Marshal: %q", c.Marshal())
+	}
+	// an emptied sub-config writes nothing, not an empty line
+	c.Del("db.port")
+	c.Del("db.tls.on")
+	if got := c.Marshal(); got != "\n" {
+		t.Errorf("empty sub-configs must not produce lines, got %q", got)
+	}
+}
+
+// 9. Values put with Set are merged like any other value by MergeXConfig.
+func TestV052SetDoesNotForceReplace(t *testing.T) {
+	a := New()
+	a.Set("tag", "x")
+	b := New()
+	b.LoadString("tag=y\n")
+	if err := b.MergeXConfig(a); err != nil {
+		t.Fatal(err)
+	}
+	if tags, _ := b.GetStringCollection("tag"); len(tags) != 2 || tags[0] != "y" || tags[1] != "x" {
+		t.Errorf("expected [y x] after merge, got %v", tags)
+	}
+}
+
+// 10. Load into a config replaces only the leaves of a sub-config it brings.
+func TestV052LoadSubConfigLeafByLeaf(t *testing.T) {
+	c := New()
+	if err := c.LoadString("db.host=h\ndb.port=1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.LoadString("db.port=2\n"); err != nil {
+		t.Fatal(err)
+	}
+	if h, _ := c.GetString("db.host"); h != "h" {
+		t.Errorf("db.host must survive a Load of db.port, got %q", h)
+	}
+	if p, _ := c.GetInt("db.port"); p != 2 {
+		t.Errorf("db.port must be replaced, got %v", p)
+	}
+	if err := c.MergeString("db.port=3\n"); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := c.GetIntCollection("db.port"); len(p) != 2 || p[1] != 3 {
+		t.Errorf("merge into a sub-config leaf: expected [2 3], got %v", p)
+	}
+	// a Load can still replace a whole sub-config by a value
+	if err := c.LoadString("db=none\n"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := c.Get("db"); v != false {
+		t.Errorf("db must be replaced by the loaded value, got %T(%v)", v, v)
+	}
+}
+
+// 11. Sub-configs are locked when they are modified through their parent, so a
+// sub-config pointer can be used concurrently (meaningful with go test -race).
+func TestV052SubConfigConcurrentAccess(t *testing.T) {
+	c := New()
+	c.Set("db.n", 0)
+	sub := c.GetConfig("db")
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(4)
+		go func(i int) { defer wg.Done(); c.Set("db.n", i) }(i)
+		go func(i int) { defer wg.Done(); sub.Set("m", i); sub.GetInt("n") }(i)
+		go func() { defer wg.Done(); c.Marshal(); c.Get("db.m") }()
+		go func() { defer wg.Done(); c.Clone(); c.MergeString("db.k=1\n") }()
+	}
+	wg.Wait()
+	if _, ok := c.GetInt("db.n"); !ok {
+		t.Error("db.n lost")
+	}
+}
+
+// 12. Keys that cannot be written back to a .conf file are rejected.
+func TestV052InvalidKeysAreRejected(t *testing.T) {
+	logbuf := captureLog(t)
+	for _, key := range []string{"#k", ";k", "a=b", "a..b", ".a", "a.", "a+", "a:", "x.#y", "a\nb"} {
+		c := New()
+		c.Set(key, "v")
+		if len(c.Order) != 0 || len(c.Parameters) != 0 {
+			t.Errorf("Set(%q) must not store anything, got %v", key, c.Order)
+		}
+		if err := c.Add(key, "v"); err == nil {
+			t.Errorf("Add(%q) must return an error", key)
+		}
+	}
+	if logbuf.Len() == 0 {
+		t.Error("invalid keys in Set must be logged")
+	}
+	for _, line := range []string{"a..b=1", ".a=1", "x.#y=1"} {
+		if err := New().LoadString(line); err == nil {
+			t.Errorf("LoadString(%q) must return an error", line)
+		}
+	}
+	// an indented comment stays a comment
+	c := New()
+	if err := c.LoadString("  # note: a=b\nk=1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Marshal(); got != "  # note: a=b\nk=1\n" {
+		t.Errorf("indented comment: got %q", got)
+	}
+}
+
+// 13. The zero value XConfig{} is usable.
+func TestV052ZeroValueXConfig(t *testing.T) {
+	noPanic(t, "zero value", func() {
+		var c XConfig
+		c.Set("a", 1)
+		if err := c.Add("b", "x"); err != nil {
+			t.Fatal(err)
+		}
+		var d XConfig
+		if err := d.LoadString("k=v\n"); err != nil {
+			t.Fatal(err)
+		}
+		var e XConfig
+		if err := e.MergeXConfig(&d); err != nil {
+			t.Fatal(err)
+		}
+		e.Del("k")
+		if got := c.Marshal(); got != "a=1\nb=x\n" {
+			t.Errorf("zero value Marshal: %q", got)
+		}
+	})
+}
+
+// 14. The operator is read just before the first '=' only.
+func TestV052OperatorDetection(t *testing.T) {
+	c := New()
+	if err := c.LoadString("a=x\na+=b:=c\nz=x\nz:=y+=w\n"); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(c.Order) != "[a z]" {
+		t.Errorf("keys: %v", c.Order)
+	}
+	if v, _ := c.GetStringCollection("a"); len(v) != 2 || v[1] != "b:=c" {
+		t.Errorf("a += b:=c: expected [x b:=c], got %v", v)
+	}
+	if v, _ := c.Get("z"); v != "y+=w" {
+		t.Errorf("z := y+=w: got %v", v)
+	}
+}
+
+// 15. The getters return copies of the stored arrays.
+func TestV052GettersReturnCopies(t *testing.T) {
+	c := New()
+	c.LoadString("s=a\ns=b\nn=1\nn=2\n")
+	s, _ := c.GetStringCollection("s")
+	s[0] = "CHANGED"
+	n, _ := c.Get("n")
+	n.([]int)[0] = 99
+	if v, _ := c.GetStringCollection("s"); v[0] != "a" {
+		t.Errorf("GetStringCollection returned the internal slice: %v", v)
+	}
+	if v, _ := c.GetIntCollection("n"); v[0] != 1 {
+		t.Errorf("Get returned the internal slice: %v", v)
 	}
 }
